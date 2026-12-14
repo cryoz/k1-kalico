@@ -124,6 +124,130 @@ clock_setup(void)
         ;
 }
 
+// Return the RCC_CFGR bits that select a PLL multiplier on STM32F1-compatible
+// chips with an extended PLLMUL field (PLLMUL[4] is bit 27).
+static uint32_t
+extended_pll_multiplier_bits(uint32_t mul)
+{
+    if (mul > 16)
+        // Multipliers above 16 are encoded with PLLMUL[4] (bit 27) set
+        return ((mul - 17) << RCC_CFGR_PLLMULL_Pos) | (1 << 27);
+    return (mul - 2) << RCC_CFGR_PLLMULL_Pos;
+}
+
+#if CONFIG_MACH_GD32F303XX
+  #if !CONFIG_STM32_CLOCK_REF_INTERNAL \
+      && (2 * CONFIG_CLOCK_FREQ) % CONFIG_CLOCK_REF_FREQ
+    #error "Unable to generate the requested clock rate from this crystal"
+  #endif
+  #if CONFIG_USB && CONFIG_CLOCK_FREQ != 120000000
+    #error "Unable to generate a 48Mhz usb clock at this system clock rate"
+  #endif
+#endif
+
+// The GD32F303 is register compatible with the STM32F103, but supports a
+// 120Mhz system clock and has an extended USB clock divider.
+#define GD32F303_USB_DIV2_5        (2 << 22)
+#define GD32F303_PWR_LDO_HIGH      (3 << 14)
+#define GD32F303_PWR_HIGHDR_ENABLE (1 << 16)
+#define GD32F303_PWR_HIGHDR_READY  (1 << 16)
+#define GD32F303_PWR_HIGHDR_SWITCH (1 << 17)
+#define GD32F303_PWR_SWITCH_READY  (1 << 17)
+#define GD32F303_RCU_CFG1          (*(volatile uint32_t *)(RCC_BASE + 0x2c))
+#define GD32F303_RCU_PLLPRESEL     (1u << 30)
+#define GD32F303_RCU_ADCPSC_3      (1u << 29)
+
+// TIMER2 is not running yet. Use the F30x SDK's startup delay loops.
+static void
+gd32_clock_delay(uint32_t count)
+{
+    for (volatile uint32_t i = 0; i < count; i++)
+        ;
+}
+
+static void
+clock_reset_gd32f303(void)
+{
+    RCC->CR |= RCC_CR_HSION;
+    while (!(RCC->CR & RCC_CR_HSIRDY))
+        ;
+
+    // A bootloader may leave the PLL selected. Step AHB down through
+    // /2, /4, /8 and /16 without speeding up an already divided bus.
+    if ((RCC->CFGR & RCC_CFGR_SWS_Msk) == RCC_CFGR_SWS_PLL) {
+        gd32_clock_delay(0x50);
+        for (uint32_t div = RCC_CFGR_HPRE_DIV2; div <= RCC_CFGR_HPRE_DIV16;
+             div += 1u << RCC_CFGR_HPRE_Pos) {
+            uint32_t cfg = RCC->CFGR;
+            if ((cfg & RCC_CFGR_HPRE_Msk) < div) {
+                RCC->CFGR = (cfg & ~RCC_CFGR_HPRE_Msk) | div;
+                gd32_clock_delay(0x50);
+            }
+        }
+    }
+    RCC->CFGR &= ~RCC_CFGR_SW_Msk;
+    while ((RCC->CFGR & RCC_CFGR_SWS_Msk) != RCC_CFGR_SWS_HSI)
+        ;
+    gd32_clock_delay(200 * 10); // SDK _soft_delay_(200)
+    RCC->CR &= ~(RCC_CR_PLLON | RCC_CR_CSSON | RCC_CR_HSEON);
+    while (RCC->CR & (RCC_CR_PLLRDY | RCC_CR_HSERDY))
+        ;
+    RCC->CIR = 0x009f0000; // Disable RCU interrupts and clear pending flags
+    RCC->CR &= ~RCC_CR_HSEBYP;
+    RCC->CFGR = 0;
+    // Select HXTAL and clear the ADC divider extension left by the loader.
+    GD32F303_RCU_CFG1 &= ~(GD32F303_RCU_PLLPRESEL | GD32F303_RCU_ADCPSC_3);
+}
+
+static void
+clock_setup_gd32f303(void)
+{
+    uint32_t cfgr;
+    if (!CONFIG_STM32_CLOCK_REF_INTERNAL) {
+        RCC->CR |= RCC_CR_HSEON;
+        while (!(RCC->CR & RCC_CR_HSERDY))
+            ;
+        uint32_t div = CONFIG_CLOCK_FREQ / (CONFIG_CLOCK_REF_FREQ / 2);
+        cfgr = 1 << RCC_CFGR_PLLSRC_Pos;
+        if ((div & 1) && div <= 32)
+            cfgr |= RCC_CFGR_PLLXTPRE_HSE_DIV2;
+        else
+            div /= 2;
+        cfgr |= extended_pll_multiplier_bits(div);
+    } else {
+        uint32_t div2 = (CONFIG_CLOCK_FREQ / 8000000) * 2;
+        cfgr = ((0 << RCC_CFGR_PLLSRC_Pos)
+                | extended_pll_multiplier_bits(div2));
+    }
+    // Full CFG0 write also clears ADCPSC[2] (bit 28). PCLK2 / 8 = 7.5MHz.
+    cfgr |= RCC_CFGR_PPRE1_DIV2 | RCC_CFGR_PPRE2_DIV2 | RCC_CFGR_ADCPRE_DIV8;
+    if (CONFIG_USB)
+        // The GD32F303 encoding 2 selects PLLCLK / 2.5 (120Mhz / 2.5=48Mhz).
+        cfgr |= GD32F303_USB_DIV2_5;
+    RCC->CFGR = cfgr;
+
+    // Select the high performance LDO mode before switching to 120Mhz.
+    RCC->APB1ENR |= RCC_APB1ENR_PWREN;
+    PWR->CR |= GD32F303_PWR_LDO_HIGH;
+
+    RCC->CR |= RCC_CR_PLLON;
+    // FMC_WS[2:0] = 2. STM32's prefetch bit is reserved on GD32F303.
+    FLASH->ACR = 2;
+    while (!(RCC->CR & RCC_CR_PLLRDY))
+        ;
+
+    PWR->CR |= GD32F303_PWR_HIGHDR_ENABLE;
+    while (!(PWR->CSR & GD32F303_PWR_HIGHDR_READY))
+        ;
+    PWR->CR |= GD32F303_PWR_HIGHDR_SWITCH;
+    while (!(PWR->CSR & GD32F303_PWR_SWITCH_READY))
+        ;
+
+    RCC->CFGR = cfgr | RCC_CFGR_SW_PLL;
+    while ((RCC->CFGR & RCC_CFGR_SWS_Msk) != RCC_CFGR_SWS_PLL)
+        ;
+}
+
 
 /****************************************************************
  * GPIO setup
@@ -278,6 +402,10 @@ usb_stm32duino_bootloader(void)
 void
 bootloader_request(void)
 {
+    if (CONFIG_MACH_GD32F303 && CONFIG_BOARD_INFO_CONFIGURE) {
+        gd32_creality_request();
+        return;
+    }
     try_request_canboot();
     if (CONFIG_STM32_FLASH_START_800)
         usb_hid_bootloader();
@@ -294,8 +422,12 @@ bootloader_request(void)
 void
 armcm_main(void)
 {
-    // Run SystemInit() and then restore VTOR
-    SystemInit();
+    if (CONFIG_MACH_GD32F303 && CONFIG_BOARD_INFO_CONFIGURE)
+        gd32_creality_check();
+    if (CONFIG_MACH_GD32F303XX)
+        clock_reset_gd32f303();
+    else
+        SystemInit();
     SCB->VTOR = (uint32_t)VectorTable;
 
     // Reset peripheral clocks (for some bootloaders that don't)
@@ -304,7 +436,10 @@ armcm_main(void)
     RCC->APB2ENR = 0;
 
     // Setup clocks
-    clock_setup();
+    if (CONFIG_MACH_GD32F303XX)
+        clock_setup_gd32f303();
+    else
+        clock_setup();
 
     // Disable JTAG to free PA15, PB3, PB4
     enable_pclock(AFIO_BASE);

@@ -60,11 +60,17 @@ adc_calibrate(ADC_TypeDef *adc)
     adc->CR2 = ADC_CR2_ADON;
     udelay(10);
     adc->CR2 = ADC_CR2_ADON | ADC_CR2_RSTCAL;
-    while (adc->CR2 & ADC_CR2_RSTCAL)
-        ;
+    uint32_t timeout = timer_read_time() + timer_from_us(5000);
+    while (adc->CR2 & ADC_CR2_RSTCAL) {
+        if (CONFIG_MACH_GD32F303 && !timer_is_before(timer_read_time(), timeout))
+            shutdown("ADC calibration reset timeout");
+    }
     adc->CR2 = ADC_CR2_ADON | ADC_CR2_CAL;
-    while (adc->CR2 & ADC_CR2_CAL)
-        ;
+    timeout = timer_read_time() + timer_from_us(5000);
+    while (adc->CR2 & ADC_CR2_CAL) {
+        if (CONFIG_MACH_GD32F303 && !timer_is_before(timer_read_time(), timeout))
+            shutdown("ADC calibration timeout");
+    }
 #endif
 }
 

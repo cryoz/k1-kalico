@@ -90,6 +90,7 @@ source "src/simulator/Kconfig"
 
 config MCU_MENU
 	string 
+	default "G" if MACH_GD32F303 || MACH_GD32E230
 	default "S" if MACH_STM32
 	default "G" if MACH_GD32
 

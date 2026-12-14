@@ -107,9 +107,9 @@ class PrinterTemperatureMCU:
             ("stm32l4", self.config_stm32g0),
             ("stm32h723", self.config_stm32h723),
             ("stm32h7", self.config_stm32h7),
-            ("gd32e230x8", self.config_gd32e230x8),
-            ("gd32f303xe", self.config_gd32f303xe),
-            ("gd32f303xb", self.config_gd32f303xb),
+            # Match both family names and legacy part suffixes (x8, xe, xb).
+            ("gd32e230", self.config_gd32e230),
+            ("gd32f303", self.config_gd32f303),
             ("", self.config_unknown),
         ]
         for name, func in cfg_funcs:
@@ -147,15 +147,11 @@ class PrinterTemperatureMCU:
             "MCU temperature not supported on %s" % (self.mcu_type,)
         )
 
-    def config_gd32e230x8(self):
+    def config_gd32e230(self):
         self.slope = 3.3 / -0.004300
         self.base_temperature = self.calc_base(25.0, 1.45 / 3.3)
 
-    def config_gd32f303xe(self):
-        self.slope = 3.3 / -0.004100
-        self.base_temperature = self.calc_base(25.0, 1.45 / 3.3)
-
-    def config_gd32f303xb(self):
+    def config_gd32f303(self):
         self.slope = 3.3 / -0.004100
         self.base_temperature = self.calc_base(25.0, 1.45 / 3.3)
 

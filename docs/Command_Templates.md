@@ -219,6 +219,16 @@ emit("G0 Z15 F300")
 
 ```
 
+#### Python: Macro parameters
+
+Parameters passed to python macros are stored in the `params` variable.
+
+```
+[gcode_macro PARAMETER_EXAMPLE]
+gcode:
+  !respond_info(f"{params}")
+```
+
 #### Python: Rawparams
 
 ```
@@ -271,6 +281,11 @@ gcode:
 - raise_error / action_raise_error
 - call_remote_method / action_call_remote_method
 - math
+
+The Python helpers `wait_while(check)` and `wait_until(check)` call a
+function that takes no arguments until it returns `False` or `True`,
+respectively. `sleep(seconds)` waits for the specified duration.
+`HEATER_INTERRUPT` stops these waits and aborts the macro with an error.
 
 ## Actions
 

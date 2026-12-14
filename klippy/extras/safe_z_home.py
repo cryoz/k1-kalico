@@ -45,9 +45,9 @@ class SafeZHoming:
             if "z" not in kin_status["homed_axes"]:
                 # Always perform the z_hop if the Z axis is not homed
                 pos[2] = 0
-                toolhead.set_position(pos, homing_axes=[2])
+                toolhead.set_position(pos, homing_axes="z")
                 toolhead.manual_move([None, None, self.z_hop], self.z_hop_speed)
-                toolhead.get_kinematics().clear_homing_state((2,))
+                toolhead.get_kinematics().clear_homing_state("z")
             elif pos[2] < self.z_hop:
                 # If the Z axis is homed, and below z_hop, lift it to z_hop
                 toolhead.manual_move([None, None, self.z_hop], self.z_hop_speed)
@@ -66,13 +66,17 @@ class SafeZHoming:
                 axis_order = "xy"
             for axis in axis_order:
                 if axis == "x" and need_x:
-                    g28_gcmd = self.gcode.create_gcode_command(
-                        "G28", "G28", {"X": "0"}
+                    g28_gcmd = gcmd.create_subcommand(
+                        "G28",
+                        "G28",
+                        {"X": "0"},
                     )
                     self.prev_G28(g28_gcmd)
                 elif axis == "y" and need_y:
-                    g28_gcmd = self.gcode.create_gcode_command(
-                        "G28", "G28", {"Y": "0"}
+                    g28_gcmd = gcmd.create_subcommand(
+                        "G28",
+                        "G28",
+                        {"Y": "0"},
                     )
                     self.prev_G28(g28_gcmd)
 
@@ -87,12 +91,17 @@ class SafeZHoming:
             ):
                 raise gcmd.error("Must home X and Y axes first")
 
+            # Do we need to detach the probe?
+            dockable = self.printer.lookup_object("dockable_probe", None)
+            if dockable is not None and dockable.detach_dockable_before_z_home:
+                dockable.detach_probe(gcmd=gcmd)
+
             # Move to safe XY homing position
             prevpos = toolhead.get_position()
             toolhead.manual_move([self.home_x_pos, self.home_y_pos], self.speed)
 
             # Home Z
-            g28_gcmd = self.gcode.create_gcode_command("G28", "G28", {"Z": "0"})
+            g28_gcmd = gcmd.create_subcommand("G28", "G28", {"Z": "0"})
             self.prev_G28(g28_gcmd)
 
             # Perform Z Hop again for pressure-based probes

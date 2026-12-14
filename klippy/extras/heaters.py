@@ -1,29 +1,32 @@
 # Tracking of PWM controlled heaters and their temperature control
 #
-# Copyright (C) 2016-2020  Kevin O'Connor <kevin@koconnor.net>
+# Copyright (C) 2016-2025  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import collections
-import os
+import contextlib
 import logging
+import os
 import threading
+
 from .control_mpc import (
-    ControlMPC,
     FILAMENT_TEMP_SRC_AMBIENT,
     FILAMENT_TEMP_SRC_FIXED,
     FILAMENT_TEMP_SRC_SENSOR,
+    ControlMPC,
 )
-
 
 ######################################################################
 # Heater
 ######################################################################
 
 KELVIN_TO_CELSIUS = -273.15
-MAX_HEAT_TIME = 5.0
+MAX_HEAT_TIME = 3.0
 AMBIENT_TEMP = 25.0
 PID_PARAM_BASE = 255.0
 MAX_MAINTHREAD_TIME = 5.0
+QUELL_STALE_TIME = 7.0
+MIN_PWM_CHANGE_RATIO = 0.05
 PID_PROFILE_VERSION = 1
 PID_PROFILE_OPTIONS = {
     "pid_target": (float, "%.2f"),
@@ -34,6 +37,42 @@ PID_PROFILE_OPTIONS = {
     "pid_ki": (float, "%.3f"),
     "pid_kd": (float, "%.3f"),
 }
+PID_CONTROL_TYPES = ("pid", "pid_v", "dual_loop_pid")
+DUAL_LOOP_PID_INNER_TARGET_OPTION = "inner_target_temp"
+DUAL_LOOP_PID_INNER_TARGET_DEPRECATED_OPTION = "inner_max_temp"
+
+
+def lookup_dual_loop_pid_inner_target_temp(config):
+    inner_target_temp = config.getfloat(DUAL_LOOP_PID_INNER_TARGET_OPTION, None)
+    inner_max_temp = config.getfloat(
+        DUAL_LOOP_PID_INNER_TARGET_DEPRECATED_OPTION, None
+    )
+    if inner_target_temp is not None and inner_max_temp is not None:
+        raise config.error(
+            "Options '%s' and '%s' may not both be specified"
+            % (
+                DUAL_LOOP_PID_INNER_TARGET_OPTION,
+                DUAL_LOOP_PID_INNER_TARGET_DEPRECATED_OPTION,
+            )
+        )
+    if inner_target_temp is not None:
+        return inner_target_temp
+    if inner_max_temp is not None:
+        config.deprecate(DUAL_LOOP_PID_INNER_TARGET_DEPRECATED_OPTION)
+        return inner_max_temp
+    return config.getfloat(DUAL_LOOP_PID_INNER_TARGET_OPTION)
+
+
+class HeaterCalibration:
+    def __init__(self, heater):
+        self.heater = heater
+
+    def set_control(self, control, keep_target=True):
+        if self.heater._calibration is not self:
+            raise self.heater.printer.command_error(
+                "Heater calibration is no longer active"
+            )
+        return self.heater._set_control(control, keep_target)
 
 
 class Heater:
@@ -46,11 +85,15 @@ class Heater:
         self.configfile = self.printer.lookup_object("configfile")
         # Setup sensor
         self.sensor = sensor
+        self.mpc_sensors = []
         self.min_temp = config.getfloat("min_temp", minval=KELVIN_TO_CELSIUS)
         self.max_temp = config.getfloat("max_temp", above=self.min_temp)
         self.sensor.setup_minmax(self.min_temp, self.max_temp)
         self.sensor.setup_callback(self.temperature_callback)
         self.pwm_delay = self.sensor.get_report_time_delta()
+        self.lost_update_tolerance = float(
+            config.getint("lost_update_tolerance", 2, minval=0) + 1
+        )
         # Setup temperature checks
         self.min_extrude_temp = config.getfloat(
             "min_extrude_temp",
@@ -66,6 +109,7 @@ class Heater:
         self.max_power = config.getfloat(
             "max_power", 1.0, above=0.0, maxval=1.0
         )
+        self.min_pwm_change = self.max_power * MIN_PWM_CHANGE_RATIO
         self.config_smooth_time = config.getfloat("smooth_time", 1.0, above=0.0)
         self.smooth_time = self.config_smooth_time
         self.inv_smooth_time = 1.0 / self.smooth_time
@@ -89,13 +133,15 @@ class Heater:
         pwm_cycle_time = config.getfloat(
             "pwm_cycle_time", 0.100, above=0.0, maxval=self.pwm_delay
         )
-        self.mcu_pwm.setup_cycle_time(pwm_cycle_time)
+        hardware_pwm = config.getboolean("hardware_pwm", False)
+        self.mcu_pwm.setup_cycle_time(pwm_cycle_time, hardware_pwm)
         self.mcu_pwm.setup_max_duration(MAX_HEAT_TIME)
         # Load additional modules
         self.printer.load_object(config, "verify_heater %s" % (short_name,))
         self.printer.load_object(config, "pid_calibrate")
         self.gcode = self.printer.lookup_object("gcode")
         self.pmgr = self.ProfileManager(self)
+        self._calibration = None
         self.control = self.lookup_control(
             self.pmgr.init_default_profile(), True
         )
@@ -156,11 +202,15 @@ class Heater:
             value = 0.0
         if (read_time < self.next_pwm_time or not self.last_pwm_value) and abs(
             value - self.last_pwm_value
-        ) < 0.05:
+        ) < self.min_pwm_change:
             # No significant change in value - can suppress update
             return
         pwm_time = read_time + self.pwm_delay
-        self.next_pwm_time = pwm_time + 0.75 * MAX_HEAT_TIME
+        self.next_pwm_time = (
+            pwm_time
+            + MAX_HEAT_TIME
+            - (self.lost_update_tolerance * self.pwm_delay + 0.001)
+        )
         self.last_pwm_value = value
         self.mcu_pwm.set_pwm(pwm_time, value)
         # logging.debug("%s: pwm=%.3f@%.3f (from %.3f@%.3f [%.3f])",
@@ -180,6 +230,8 @@ class Heater:
                 self.smoothed_temp >= self.min_extrude_temp or self.cold_extrude
             )
         # logging.debug("temp: %.3f %f = %f", read_time, temp)
+        for mpc_sensor in self.mpc_sensors:
+            mpc_sensor.process_temp_update(self.get_control(), read_time)
 
     def _handle_shutdown(self):
         self.verify_mainthread_time = -999.0
@@ -187,6 +239,9 @@ class Heater:
     # External commands
     def get_name(self):
         return self.name
+
+    def add_mpc_sensor(self, mpc_sensor):
+        self.mpc_sensors.append(mpc_sensor)
 
     def get_pwm_delay(self):
         return self.pwm_delay
@@ -212,11 +267,10 @@ class Heater:
             self.target_temp = degrees
 
     def get_temp(self, eventtime):
-        print_time = (
-            self.mcu_pwm.get_mcu().estimated_print_time(eventtime) - 5.0
-        )
+        est_print_time = self.mcu_pwm.get_mcu().estimated_print_time(eventtime)
+        quell_time = est_print_time - QUELL_STALE_TIME
         with self.lock:
-            if self.last_temp_time < print_time:
+            if self.last_temp_time < quell_time:
                 return 0.0, self.target_temp
             return self.smoothed_temp, self.target_temp
 
@@ -226,7 +280,31 @@ class Heater:
                 eventtime, self.smoothed_temp, self.target_temp
             )
 
+    def check_not_calibrating(self):
+        if self._calibration is not None:
+            raise self.printer.command_error(
+                "Heater '%s' is being calibrated" % self.get_name()
+            )
+
+    @contextlib.contextmanager
+    def calibration(self):
+        """Reserve this heater for the duration of a calibration."""
+        self.check_not_calibrating()
+        calibration = HeaterCalibration(self)
+        self._calibration = calibration
+        try:
+            yield calibration
+        except BaseException:
+            self.set_temp(0.0)
+            raise
+        finally:
+            self._calibration = None
+
     def set_control(self, control, keep_target=True):
+        self.check_not_calibrating()
+        return self._set_control(control, keep_target)
+
+    def _set_control(self, control, keep_target):
         with self.lock:
             old_control = self.control
             self.control = control
@@ -282,6 +360,7 @@ class Heater:
         return False
 
     def set_cold_extrude(self, cold_extrude, min_extrude_temp):
+        self.check_not_calibrating()
         if cold_extrude is None and min_extrude_temp is None:
             self.gcode.respond_info(
                 "Cold extrudes are %s (min temp %.2fC)"
@@ -311,6 +390,7 @@ class Heater:
     cmd_SET_HEATER_TEMPERATURE_help = "Sets a heater temperature"
 
     def cmd_SET_HEATER_TEMPERATURE(self, gcmd):
+        self.check_not_calibrating()
         temp = gcmd.get_float("TARGET", 0.0)
         pheaters = self.printer.lookup_object("heaters")
         pheaters.set_temperature(self, temp)
@@ -327,6 +407,7 @@ class Heater:
     cmd_SET_SMOOTH_TIME_help = "Set the smooth time for the given heater"
 
     def cmd_SET_SMOOTH_TIME(self, gcmd):
+        self.check_not_calibrating()
         save_to_profile = gcmd.get_int("SAVE_TO_PROFILE", 0, minval=0, maxval=1)
         self.smooth_time = gcmd.get_float(
             "SMOOTH_TIME", self.config_smooth_time, minval=0.0
@@ -340,6 +421,7 @@ class Heater:
     cmd_SET_HEATER_PID_help = "Sets a heater PID parameter"
 
     def cmd_SET_HEATER_PID(self, gcmd):
+        self.check_not_calibrating()
         if not isinstance(self.control, (ControlPID, ControlVelocityPID)):
             raise gcmd.error("Not a PID/PID_V controlled heater")
         kp = gcmd.get_float("KP", None)
@@ -626,6 +708,33 @@ class Heater:
                 "pid_ki": ki,
                 "pid_kd": kd,
             }
+            if control == "dual_loop_pid":
+                # The inner loop has its own gains, default to the values from
+                # the current profile when not overridden on the command line.
+                inner_kp = self._check_value_gcmd(
+                    "INNER_KP",
+                    current_profile.get("inner_pid_kp"),
+                    gcmd,
+                    float,
+                    False,
+                )
+                inner_ki = self._check_value_gcmd(
+                    "INNER_KI",
+                    current_profile.get("inner_pid_ki"),
+                    gcmd,
+                    float,
+                    False,
+                )
+                inner_kd = self._check_value_gcmd(
+                    "INNER_KD",
+                    current_profile.get("inner_pid_kd"),
+                    gcmd,
+                    float,
+                    False,
+                )
+                temp_profile["inner_pid_kp"] = inner_kp
+                temp_profile["inner_pid_ki"] = inner_ki
+                temp_profile["inner_pid_kd"] = inner_kd
             temp_control = self.outer_instance.lookup_control(
                 temp_profile, load_clean
             )
@@ -638,15 +747,34 @@ class Heater:
             )
             if smooth_time is not None:
                 msg += "Smooth Time: %.3f\n" % smooth_time
-            msg += (
-                "pid_Kp=%.3f pid_Ki=%.3f pid_Kd=%.3f\n"
-                "have been set as current profile." % (kp, ki, kd)
-            )
+            msg += "pid_Kp=%.3f pid_Ki=%.3f pid_Kd=%.3f\n" % (kp, ki, kd)
+            if control == "dual_loop_pid":
+                msg += (
+                    "inner_pid_Kp=%.3f inner_pid_Ki=%.3f "
+                    "inner_pid_Kd=%.3f\n" % (inner_kp, inner_ki, inner_kd)
+                )
+            msg += "have been set as current profile."
             self.outer_instance.gcode.respond_info(msg)
             self.save_profile(profile_name=profile_name, verbose=True)
 
+        def _profile_fields_msg(self, profile):
+            # Generic field dump for non-PID profile types
+            msg = "Control: %s\n" % (profile["control"],)
+            for key, value in sorted(profile.items()):
+                if key in ("control", "name") or value is None:
+                    continue
+                if isinstance(value, (int, float, str)):
+                    msg += "%s: %s\n" % (key, value)
+            msg += "name: %s" % (profile["name"],)
+            return msg
+
         def get_values(self, profile_name, gcmd, verbose):
             temp_profile = self.outer_instance.get_control().get_profile()
+            if temp_profile["control"] not in PID_CONTROL_TYPES:
+                self.outer_instance.gcode.respond_info(
+                    self._profile_fields_msg(temp_profile)
+                )
+                return
             target = temp_profile["pid_target"]
             tolerance = temp_profile["pid_tolerance"]
             control = temp_profile["control"]
@@ -659,31 +787,71 @@ class Heater:
                 else temp_profile["smooth_time"]
             )
             name = temp_profile["name"]
-            self.outer_instance.gcode.respond_info(
+            msg = (
                 "PID Parameters:\n"
                 "Target: %.2f,\n"
                 "Tolerance: %.4f\n"
                 "Control: %s\n"
                 "Smooth Time: %.3f\n"
                 "pid_Kp=%.3f pid_Ki=%.3f pid_Kd=%.3f\n"
-                "name: %s"
-                % (target, tolerance, control, smooth_time, kp, ki, kd, name)
+                % (target, tolerance, control, smooth_time, kp, ki, kd)
             )
+            if control == "dual_loop_pid":
+                msg += (
+                    "inner_pid_Kp=%.3f inner_pid_Ki=%.3f "
+                    "inner_pid_Kd=%.3f\n"
+                    % (
+                        temp_profile["inner_pid_kp"],
+                        temp_profile["inner_pid_ki"],
+                        temp_profile["inner_pid_kd"],
+                    )
+                )
+            msg += "name: %s" % name
+            self.outer_instance.gcode.respond_info(msg)
 
         def save_profile(self, profile_name=None, gcmd=None, verbose=True):
             temp_profile = self.outer_instance.get_control().get_profile()
+            control = temp_profile["control"]
+            if control not in PID_CONTROL_TYPES and control != "watermark":
+                self.outer_instance.gcode.respond_info(
+                    "Saving [%s] profiles with PID_PROFILE SAVE"
+                    " is not supported." % (control,)
+                )
+                return
             if profile_name is None:
                 profile_name = temp_profile["name"]
             section_name = self._compute_section_name(profile_name)
             self.outer_instance.configfile.set(
                 section_name, "pid_version", PID_PROFILE_VERSION
             )
-            for key, (type, placeholder) in PID_PROFILE_OPTIONS.items():
-                value = temp_profile[key]
-                if value is not None:
-                    self.outer_instance.configfile.set(
-                        section_name, key, placeholder % value
-                    )
+            if control == "watermark":
+                self.outer_instance.configfile.set(
+                    section_name, "control", control
+                )
+                self.outer_instance.configfile.set(
+                    section_name,
+                    "max_delta",
+                    "%.4f" % (temp_profile["max_delta"],),
+                )
+            else:
+                is_dual_loop = control == "dual_loop_pid"
+                for key, (type, placeholder) in PID_PROFILE_OPTIONS.items():
+                    value = temp_profile[key]
+                    if value is not None:
+                        self.outer_instance.configfile.set(
+                            section_name, key, placeholder % value
+                        )
+                    # Mirror the inner/secondary loop keys read in
+                    # _init_profile
+                    if is_dual_loop and key in ("pid_kp", "pid_ki", "pid_kd"):
+                        inner_key = "inner_" + key
+                        inner_value = temp_profile.get(inner_key)
+                        if inner_value is not None:
+                            self.outer_instance.configfile.set(
+                                section_name,
+                                inner_key,
+                                placeholder % inner_value,
+                            )
             temp_profile["name"] = profile_name
             self.profiles[profile_name] = temp_profile
             if verbose:
@@ -750,6 +918,11 @@ class Heater:
                 % (profile["name"], self.outer_instance.short_name)
             )
             if verbose == "high":
+                if profile["control"] not in PID_CONTROL_TYPES:
+                    self.outer_instance.gcode.respond_info(
+                        self._profile_fields_msg(profile)
+                    )
+                    return
                 smooth_time = (
                     self.outer_instance.get_smooth_time()
                     if profile["smooth_time"] is None
@@ -770,6 +943,16 @@ class Heater:
                         profile["pid_kd"],
                     )
                 )
+                if profile["control"] == "dual_loop_pid":
+                    msg += (
+                        "Inner PID Parameters: inner_pid_Kp=%.3f "
+                        "inner_pid_Ki=%.3f inner_pid_Kd=%.3f\n"
+                        % (
+                            profile["inner_pid_kp"],
+                            profile["inner_pid_ki"],
+                            profile["inner_pid_kd"],
+                        )
+                    )
                 self.outer_instance.gcode.respond_info(msg)
 
         def remove_profile(self, profile_name, gcmd, verbose):
@@ -794,6 +977,7 @@ class Heater:
         cmd_PID_PROFILE_help = "PID Profile Persistent Storage management"
 
         def cmd_PID_PROFILE(self, gcmd):
+            self.outer_instance.check_not_calibrating()
             options = collections.OrderedDict(
                 {
                     "LOAD": self.load_profile,
@@ -1106,7 +1290,9 @@ class ControlDualLoopPID:
             load_clean=load_clean,
         )
 
-        self.secondary_max_temp = self.heater.config.getfloat("inner_max_temp")
+        self.inner_target_temp = lookup_dual_loop_pid_inner_target_temp(
+            self.heater.config
+        )
 
     def temperature_update(
         self,
@@ -1118,20 +1304,30 @@ class ControlDualLoopPID:
         if secondary_temp is None:
             raise ValueError("Secondary temperature must be provided!")
 
+        primary_prev_temp_integ = self.primary_pid.prev_temp_integ
         primary_co, _ = self.primary_pid.calculate_output(
             read_time,
             primary_temp,
             target_temp,
         )
 
+        secondary_prev_temp_integ = self.secondary_pid.prev_temp_integ
         secondary_co, _ = self.secondary_pid.calculate_output(
             read_time,
             secondary_temp,
-            self.secondary_max_temp,
+            self.inner_target_temp,
         )
 
         co = min(primary_co, secondary_co)
         bounded_co = max(0.0, min(self.heater_max_power, co))
+
+        # If the other loop reduced the final heater output, don't let this
+        # loop retain an integrator update based on power that was never
+        # actually applied to the heater.
+        if primary_co != bounded_co:
+            self.primary_pid.prev_temp_integ = primary_prev_temp_integ
+        if secondary_co != bounded_co:
+            self.secondary_pid.prev_temp_integ = secondary_prev_temp_integ
 
         self.heater.set_pwm(read_time, bounded_co)
 
@@ -1283,6 +1479,8 @@ class PrinterHeaters:
     cmd_TURN_OFF_HEATERS_help = "Turn off all heaters"
 
     def cmd_TURN_OFF_HEATERS(self, gcmd):
+        for heater in self.heaters.values():
+            heater.check_not_calibrating()
         self.turn_off_all_heaters()
 
     # G-Code M105 temperature reporting
@@ -1308,7 +1506,7 @@ class PrinterHeaters:
         if not did_ack:
             gcmd.respond_raw(msg)
 
-    def _wait_for_temperature(self, heater):
+    def _wait_for_temperature(self, heater, gcmd):
         # Helper to wait on heater.check_busy() and report M105 temperatures
 
         if self.printer.get_start_args().get("debugoutput") is not None:
@@ -1318,14 +1516,15 @@ class PrinterHeaters:
             self.gcode.respond_raw(self._get_temp(eventtime))
             return heater.check_busy(eventtime)
 
-        self.printer.wait_while(check)
+        waiter = self.gcode.get_interrupt_token() if gcmd is None else gcmd
+        waiter.wait_while(check)
 
-    def set_temperature(self, heater, temp, wait=False):
+    def set_temperature(self, heater, temp, wait=False, gcmd=None):
         toolhead = self.printer.lookup_object("toolhead")
         toolhead.register_lookahead_callback((lambda pt: None))
         heater.set_temp(temp)
         if wait and temp:
-            self._wait_for_temperature(heater)
+            self._wait_for_temperature(heater, gcmd)
 
     cmd_TEMPERATURE_WAIT_help = "Wait for a temperature on a sensor"
 
@@ -1340,12 +1539,14 @@ class PrinterHeaters:
             raise gcmd.error(
                 "Error on 'TEMPERATURE_WAIT': missing MINIMUM or MAXIMUM."
             )
-        if self.printer.get_start_args().get("debugoutput") is not None:
-            return
         if sensor_name in self.heaters:
             sensor = self.heaters[sensor_name]
         else:
             sensor = self.printer.lookup_object(sensor_name)
+        if isinstance(sensor, Heater):
+            sensor.check_not_calibrating()
+        if self.printer.get_start_args().get("debugoutput") is not None:
+            return
 
         def check(eventtime):
             temp, _ = sensor.get_temp(eventtime)
@@ -1354,7 +1555,7 @@ class PrinterHeaters:
             gcmd.respond_raw(self._get_temp(eventtime))
             return True
 
-        self.printer.wait_while(check, error_on_cancel)
+        gcmd.wait_while(check, error_on_cancel)
 
 
 def load_config(config):

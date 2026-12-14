@@ -11,7 +11,7 @@
 #include "internal.h" // GPIO
 #include "sched.h" // sched_shutdown
 
-#define MAX_PWM (256 + 1)
+#define MAX_PWM 256
 DECL_CONSTANT("PWM_MAX", MAX_PWM);
 
 struct gpio_pwm_info {
@@ -21,8 +21,8 @@ struct gpio_pwm_info {
 
 static const struct gpio_pwm_info pwm_regs[] = {
 #if CONFIG_MACH_STM32F0
-  #if CONFIG_MACH_STM32F0x2
-    {TIM3, GPIO('B', 4), 1, GPIO_FUNCTION(1)},
+  #if CONFIG_MACH_STM32F042
+  {TIM3, GPIO('B', 4), 1, GPIO_FUNCTION(1)},
   #endif
   #if CONFIG_MACH_STM32F070
     {TIM15, GPIO('A', 2), 1, GPIO_FUNCTION(0)},
@@ -49,8 +49,8 @@ static const struct gpio_pwm_info pwm_regs[] = {
   #endif
   #if CONFIG_MACH_STM32F072
     {TIM2, GPIO('A', 1), 2, GPIO_FUNCTION(2)},
-    {TIM2, GPIO('A', 2), 3, GPIO_FUNCTION(2)},
-    {TIM2, GPIO('A', 3), 4, GPIO_FUNCTION(2)},
+    {TIM15, GPIO('A', 2), 1, GPIO_FUNCTION(0)},
+    {TIM15, GPIO('A', 3), 2, GPIO_FUNCTION(0)},
     {TIM14, GPIO('A', 4), 1, GPIO_FUNCTION(4)},
     {TIM3, GPIO('A', 6), 1, GPIO_FUNCTION(1)},
     {TIM3, GPIO('A', 7), 2, GPIO_FUNCTION(1)},
@@ -175,18 +175,18 @@ static const struct gpio_pwm_info pwm_regs[] = {
     {TIM10, GPIO('B',  8),  1, GPIO_FUNCTION(3)},
     {TIM11, GPIO('B',  9),  1, GPIO_FUNCTION(3)}
 #elif CONFIG_MACH_STM32F7
+    {TIM1, GPIO('A', 10), 3, GPIO_FUNCTION(1)},
+    {TIM1, GPIO('E', 13), 3, GPIO_FUNCTION(1)},
+    {TIM1, GPIO('A', 11), 4, GPIO_FUNCTION(1)},
+    {TIM1, GPIO('E', 14), 4, GPIO_FUNCTION(1)},
     {TIM2, GPIO('A', 15), 1, GPIO_FUNCTION(1)},
     {TIM2, GPIO('B',  3), 2, GPIO_FUNCTION(1)},
     {TIM2, GPIO('B', 10), 3, GPIO_FUNCTION(1)},
     {TIM2, GPIO('B', 11), 4, GPIO_FUNCTION(1)},
-    {TIM3, GPIO('B',  4), 1, GPIO_FUNCTION(1)},
-    {TIM3, GPIO('B',  5), 1, GPIO_FUNCTION(1)},
-    {TIM3, GPIO('C',  8), 2, GPIO_FUNCTION(1)},
-    {TIM3, GPIO('C',  9), 2, GPIO_FUNCTION(1)},
-    {TIM5, GPIO('A', 10), 3, GPIO_FUNCTION(1)},
-    {TIM5, GPIO('E', 13), 3, GPIO_FUNCTION(1)},
-    {TIM5, GPIO('A', 11), 4, GPIO_FUNCTION(1)},
-    {TIM5, GPIO('E', 14), 4, GPIO_FUNCTION(1)},
+    {TIM3, GPIO('B',  4), 1, GPIO_FUNCTION(2)},
+    {TIM3, GPIO('B',  5), 2, GPIO_FUNCTION(2)},
+    {TIM3, GPIO('C',  8), 3, GPIO_FUNCTION(2)},
+    {TIM3, GPIO('C',  9), 4, GPIO_FUNCTION(2)},
 #elif CONFIG_MACH_STM32G0
     {TIM15, GPIO('A',  2), 1, GPIO_FUNCTION(5)},
     {TIM15, GPIO('A',  3), 2, GPIO_FUNCTION(5)},
@@ -238,6 +238,19 @@ static const struct gpio_pwm_info pwm_regs[] = {
     {TIM14, GPIO('F',  0), 1, GPIO_FUNCTION(2)},
     {TIM15, GPIO('F', 12), 1, GPIO_FUNCTION(0)},
     {TIM15, GPIO('F', 13), 2, GPIO_FUNCTION(0)},
+#elif CONFIG_MACH_STM32G4
+    {TIM3,  GPIO('B',  0), 3, GPIO_FUNCTION(2)},
+    {TIM3,  GPIO('B',  1), 4, GPIO_FUNCTION(2)},
+    {TIM3,  GPIO('B',  4), 1, GPIO_FUNCTION(2)},
+    {TIM3,  GPIO('B',  5), 2, GPIO_FUNCTION(2)},
+    {TIM4,  GPIO('B',  6), 1, GPIO_FUNCTION(2)},
+    {TIM4,  GPIO('B',  7), 2, GPIO_FUNCTION(2)},
+    {TIM4,  GPIO('B',  8), 3, GPIO_FUNCTION(2)},
+    {TIM4,  GPIO('B',  9), 4, GPIO_FUNCTION(2)},
+    {TIM2,  GPIO('B', 10), 3, GPIO_FUNCTION(1)},
+    {TIM2,  GPIO('B', 11), 4, GPIO_FUNCTION(1)},
+    {TIM15,  GPIO('B', 14), 1, GPIO_FUNCTION(1)},
+    {TIM15,  GPIO('B', 15), 2, GPIO_FUNCTION(1)},
 #elif CONFIG_MACH_STM32H7
     {TIM1, GPIO('A', 8),  1, GPIO_FUNCTION(1)},
     {TIM1, GPIO('E', 9),  1, GPIO_FUNCTION(1)},
@@ -305,47 +318,78 @@ static const struct gpio_pwm_info pwm_regs[] = {
 #endif
 };
 
-struct gpio_pwm
-gpio_pwm_setup_with_max(uint8_t pin, uint32_t cycle_time, uint32_t val, uint32_t max_pwm)
+static struct gpio_pwm
+gpio_timer_setup(uint8_t pin, uint32_t cycle_time, uint32_t val,
+    int is_clock_out)
 {
-    // Find pin in pwm_regs table
-    const struct gpio_pwm_info* p = pwm_regs;
-    for (;; p++) {
-        if (p >= &pwm_regs[ARRAY_SIZE(pwm_regs)])
-            shutdown("Not a valid PWM pin");
-        if (p->pin == pin)
+    // Find a valid mapping for this pin. If multiple mappings exist,
+    // prefer the first one that is either unused or already compatible.
+    const struct gpio_pwm_info *p;
+    uint8_t pin_found = 0;
+    uint32_t hwpwm_ticks = 0, prescaler = 0, pwm_val = 0;
+    for (p = pwm_regs; p < &pwm_regs[ARRAY_SIZE(pwm_regs)]; p++) {
+        if (p->pin != pin)
+            continue;
+        pin_found = 1;
+        // Map cycle_time to pwm clock divisor
+        uint32_t pclk = get_pclock_frequency((uint32_t)p->timer);
+        uint32_t pclock_div = CONFIG_CLOCK_FREQ / pclk;
+        if (pclock_div > 1)
+            pclock_div /= 2; // Timers run at twice the normal pclock frequency
+        uint32_t pcycle_time = cycle_time / pclock_div;
+        // Convert requested cycle time (cycle_time/CLOCK_FREQ) to actual
+        // cycle time (hwpwm_ticks*prescaler*pclock_div/CLOCK_FREQ).
+        if (!is_clock_out) {
+            // In normal mode, allow the pulse frequency (cycle_time) to change
+            // in order to maintain the requested duty ratio (val/MAX_PWM).
+            hwpwm_ticks = MAX_PWM;
+            prescaler = pcycle_time / MAX_PWM;
+            pwm_val = val;
+            if (prescaler > UINT16_MAX + 1)
+                prescaler = UINT16_MAX + 1;
+            else if (prescaler < 1)
+                prescaler = 1;
+        } else {
+            // In clock output mode, allow the pulse width enable duration
+            // (val) to change in order to maintain the requested frequency.
+            pwm_val = val / pclock_div;
+            hwpwm_ticks = pcycle_time;
+            prescaler = 1;
+            while (hwpwm_ticks > UINT16_MAX) {
+                pwm_val /= 2;
+                hwpwm_ticks /= 2;
+                prescaler *= 2;
+            }
+        }
+        // Pick this pin config if timer is free, or already running with
+        // matching timing so this channel can share the same timer base.
+        if (!(p->timer->CR1 & TIM_CR1_CEN)
+            || (p->timer->PSC == (uint16_t)(prescaler - 1)
+                && p->timer->ARR == (uint16_t)(hwpwm_ticks - 1))) {
             break;
+        }
     }
-
-    // Map cycle_time to pwm clock divisor
-    uint32_t pclk = get_pclock_frequency((uint32_t)p->timer);
-    uint32_t pclock_div = CONFIG_CLOCK_FREQ / pclk;
-    if (pclock_div > 1)
-        pclock_div /= 2; // Timers run at twice the normal pclock frequency
-    uint32_t prescaler = cycle_time / (pclock_div * (max_pwm - 1));
-    if (prescaler > UINT16_MAX) {
-        prescaler = UINT16_MAX;
-    } else if (prescaler > 0) {
-        prescaler -= 1;
-    }
+    // Never found a matching pin
+    if (!pin_found)
+        shutdown("Not a valid PWM pin");
+    // Never found a free pin configuration
+    if (p >= &pwm_regs[ARRAY_SIZE(pwm_regs)])
+        shutdown("PWM already programmed at different speed");
 
     gpio_peripheral(p->pin, p->function, 0);
 
-    // Enable clock
+    // Enable requested pwm hardware block
     if (!is_enabled_pclock((uint32_t) p->timer)) {
         enable_pclock((uint32_t) p->timer);
     }
-
-    if (p->timer->CR1 & TIM_CR1_CEN) {
-        if (p->timer->PSC != (uint16_t) prescaler) {
-            shutdown("PWM already programmed at different speed");
-        }
-    } else {
-        p->timer->PSC = (uint16_t) prescaler;
-        p->timer->ARR = max_pwm - 1;
+    // dont alter the timer if it already has an identical configuration
+    if (!(p->timer->CR1 & TIM_CR1_CEN)) {
+        p->timer->PSC = prescaler - 1;
+        p->timer->ARR = hwpwm_ticks - 1;
         p->timer->EGR |= TIM_EGR_UG;
     }
 
+    // Enable requested channel of hardware pwm block
     struct gpio_pwm channel;
     switch (p->channel) {
         case 1: {
@@ -354,7 +398,7 @@ gpio_pwm_setup_with_max(uint8_t pin, uint32_t cycle_time, uint32_t val, uint32_t
             p->timer->CCMR1 &= ~(TIM_CCMR1_OC1M | TIM_CCMR1_CC1S);
             p->timer->CCMR1 |= (TIM_CCMR1_OC1M_1 | TIM_CCMR1_OC1M_2 |
                                 TIM_CCMR1_OC1PE | TIM_CCMR1_OC1FE);
-            gpio_pwm_write(channel, val);
+            gpio_pwm_write(channel, pwm_val);
             p->timer->CCER |= TIM_CCER_CC1E;
             break;
         }
@@ -364,7 +408,7 @@ gpio_pwm_setup_with_max(uint8_t pin, uint32_t cycle_time, uint32_t val, uint32_t
             p->timer->CCMR1 &= ~(TIM_CCMR1_OC2M | TIM_CCMR1_CC2S);
             p->timer->CCMR1 |= (TIM_CCMR1_OC2M_1 | TIM_CCMR1_OC2M_2 |
                                 TIM_CCMR1_OC2PE | TIM_CCMR1_OC2FE);
-            gpio_pwm_write(channel, val);
+            gpio_pwm_write(channel, pwm_val);
             p->timer->CCER |= TIM_CCER_CC2E;
             break;
         }
@@ -374,7 +418,7 @@ gpio_pwm_setup_with_max(uint8_t pin, uint32_t cycle_time, uint32_t val, uint32_t
             p->timer->CCMR2 &= ~(TIM_CCMR2_OC3M | TIM_CCMR2_CC3S);
             p->timer->CCMR2 |= (TIM_CCMR2_OC3M_1 | TIM_CCMR2_OC3M_2 |
                                 TIM_CCMR2_OC3PE | TIM_CCMR2_OC3FE);
-            gpio_pwm_write(channel, val);
+            gpio_pwm_write(channel, pwm_val);
             p->timer->CCER |= TIM_CCER_CC3E;
             break;
         }
@@ -384,7 +428,7 @@ gpio_pwm_setup_with_max(uint8_t pin, uint32_t cycle_time, uint32_t val, uint32_t
             p->timer->CCMR2 &= ~(TIM_CCMR2_OC4M | TIM_CCMR2_CC4S);
             p->timer->CCMR2 |= (TIM_CCMR2_OC4M_1 | TIM_CCMR2_OC4M_2 |
                                 TIM_CCMR2_OC4PE | TIM_CCMR2_OC4FE);
-            gpio_pwm_write(channel, val);
+            gpio_pwm_write(channel, pwm_val);
             p->timer->CCER |= TIM_CCER_CC4E;
             break;
         }
@@ -393,16 +437,26 @@ gpio_pwm_setup_with_max(uint8_t pin, uint32_t cycle_time, uint32_t val, uint32_t
     }
     // Enable PWM output
     p->timer->CR1 |= TIM_CR1_CEN;
-#if CONFIG_MACH_STM32H7 || CONFIG_MACH_STM32G0
-    p->timer->BDTR |= TIM_BDTR_MOE;
-#endif
+
+    // Advanced timers need MOE enabled.  On standard timers this is a
+    // write to reserved memory, but that seems harmless in practice.
+    p->timer->BDTR = TIM_BDTR_MOE;
+
     return channel;
 }
 
 struct gpio_pwm
 gpio_pwm_setup(uint8_t pin, uint32_t cycle_time, uint32_t val) {
-    return gpio_pwm_setup_with_max(pin, cycle_time, val, MAX_PWM);
+    return gpio_timer_setup(pin, cycle_time, val, 0);
 }
+
+void
+command_stm32_timer_output(uint32_t *args)
+{
+    gpio_timer_setup(args[0], args[1], args[2], 1);
+}
+DECL_COMMAND(command_stm32_timer_output,
+    "stm32_timer_output pin=%u cycle_ticks=%u on_ticks=%hu");
 
 void
 gpio_pwm_write(struct gpio_pwm g, uint32_t val) {

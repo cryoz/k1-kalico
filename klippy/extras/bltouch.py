@@ -4,6 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
+
 from . import probe
 from .danger_options import get_danger_options
 
@@ -14,12 +15,10 @@ TEST_TIME = 5 * 60.0
 RETRY_RESET_TIME = 1.0
 
 
-# ENDSTOP_REST_TIME = 0.001
-# ENDSTOP_SAMPLE_TIME = 0.000015
-# ENDSTOP_SAMPLE_COUNT = 4
-ENDSTOP_REST_TIME = get_danger_options().homing_start_delay
-ENDSTOP_SAMPLE_TIME = get_danger_options().endstop_sample_time
-ENDSTOP_SAMPLE_COUNT = get_danger_options().endstop_sample_count
+ENDSTOP_REST_TIME = 0.001
+ENDSTOP_SAMPLE_TIME = 0.000015
+ENDSTOP_SAMPLE_COUNT = 4
+
 
 Commands = {
     "pin_down": 0.000650,
@@ -215,12 +214,12 @@ class BLTouchEndstopWrapper:
             self.gcode.respond_info(msg + "; retrying.")
             self.send_cmd("reset", duration=RETRY_RESET_TIME)
 
-    def multi_probe_begin(self):
+    def multi_probe_begin(self, context):
         if self.stow_on_each_sample:
             return
         self.multi = "FIRST"
 
-    def multi_probe_end(self):
+    def multi_probe_end(self, context):
         if self.stow_on_each_sample:
             return
         self.sync_print_time()
@@ -229,9 +228,9 @@ class BLTouchEndstopWrapper:
         self.sync_print_time()
         self.multi = "OFF"
 
-    def probing_move(self, pos, speed):
+    def probing_move(self, pos, speed, gcmd):
         phoming = self.printer.lookup_object("homing")
-        return phoming.probing_move(self, pos, speed)
+        return phoming.probing_move(self, pos, speed, gcmd)
 
     def probe_prepare(self, hmove):
         if self.multi == "OFF" or self.multi == "FIRST":
@@ -336,6 +335,12 @@ class BLTouchEndstopWrapper:
 
 
 def load_config(config):
+    global ENDSTOP_REST_TIME
+    ENDSTOP_REST_TIME = get_danger_options().homing_start_delay
+    global ENDSTOP_SAMPLE_TIME
+    ENDSTOP_SAMPLE_TIME = get_danger_options().endstop_sample_time
+    global ENDSTOP_SAMPLE_COUNT
+    ENDSTOP_SAMPLE_COUNT = get_danger_options().endstop_sample_count
     blt = BLTouchEndstopWrapper(config)
-    config.get_printer().add_object("probe", probe.PrinterProbe(config, blt))
+    probe.PrinterProbe(config, blt)
     return blt

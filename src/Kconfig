@@ -318,7 +318,15 @@ config WANT_SOFTWARE_I2C
 config WANT_HARD_PWM
     bool "Support hardware PWM (pulse width modulation)"
     depends on HAVE_GPIO_HARD_PWM
-config WANT_GPIO_BUTTONS
+config WANT_STEPPER
+    bool "Support stepper motors"
+    depends on HAVE_GPIO
+    default y
+config WANT_ENDSTOP
+    bool "Support GPIO endstops"
+    depends on HAVE_GPIO
+    default y
+config WANT_BUTTONS
     bool "Support GPIO based button reading"
     depends on HAVE_GPIO
 
@@ -326,6 +334,9 @@ comment "----"
 config WANT_TMCUART
     bool "Support Trinamic stepper motor driver UART communication"
     depends on HAVE_GPIO
+config WANT_TMC_SPI_ENDSTOP
+    bool "Support Trinamic SPI endstops"
+    depends on WANT_SPI && !HAVE_LIMITED_CODE_SIZE
 config WANT_NEOPIXEL
     bool "Support 'neopixel' type LED control"
     depends on HAVE_GPIO
@@ -413,7 +424,7 @@ config CAN_UUID_CUSTOM
 config INLINE_STEPPER_HACK
     # Enables gcc to inline stepper_event() into the main timer irq handler
     bool
-    depends on HAVE_GPIO
+    depends on WANT_STEPPER
     default y
 config HAVE_STEPPER_OPTIMIZED_BOTH_EDGE
     bool

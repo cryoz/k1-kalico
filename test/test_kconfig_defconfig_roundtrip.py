@@ -112,3 +112,30 @@ def test_usb_product_follows_mcu_across_arch_switch(
     kconf.syms["MACH_RPXXXX"].set_value(2)
     kconf.syms["MACH_RP2040"].set_value(2)
     assert kconf.syms["USB_PRODUCT"].str_value == expected
+
+
+@pytest.mark.parametrize("profile", ["mcu", "noz", "bed"])
+def test_k1_profile_features(profile):
+    kconf = kconfiglib.Kconfig(KCONFIG, suppress_traceback=True)
+    kconf.load_config(str(ROOT / f".config.{profile}"))
+    assert not kconf.missing_syms
+    enabled = {s.name for s in kconf.unique_defined_syms if s.str_value == "y"}
+    assert {"HAVE_GPIO", "WANT_ADC", "SERIAL"} <= enabled
+    motion = {
+        "WANT_STEPPER",
+        "INLINE_STEPPER_HACK",
+        "WANT_ENDSTOP",
+        "WANT_BUTTONS",
+        "WANT_TMCUART",
+        "WANT_PULSE_COUNTER",
+    }
+    load_cell = {"WANT_HX71X", "NEED_LOAD_CELL_PROBE", "NEED_SOS_FILTER"}
+    if profile == "bed":
+        assert load_cell <= enabled
+        assert enabled.isdisjoint(motion | {"WANT_SPI", "WANT_I2C"})
+    else:
+        assert motion | {"WANT_ADXL345", "WANT_SOFTWARE_SPI"} <= enabled
+    if profile == "noz":
+        assert enabled.isdisjoint(
+            load_cell | {"WANT_I2C", "WANT_GPIO_SPI", "WANT_TMC_SPI_ENDSTOP"}
+        )

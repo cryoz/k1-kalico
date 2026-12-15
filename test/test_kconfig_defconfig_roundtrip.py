@@ -121,9 +121,8 @@ def test_k1_profile_features(profile):
     assert not kconf.missing_syms
     enabled = {s.name for s in kconf.unique_defined_syms if s.str_value == "y"}
     assert {"HAVE_GPIO", "WANT_ADC", "SERIAL"} <= enabled
+    assert {"WANT_STEPPER", "INLINE_STEPPER_HACK"} <= enabled
     motion = {
-        "WANT_STEPPER",
-        "INLINE_STEPPER_HACK",
         "WANT_ENDSTOP",
         "WANT_BUTTONS",
         "WANT_TMCUART",

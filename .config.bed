@@ -16,7 +16,8 @@ CONFIG_INITIAL_PINS=""
 # HX711, synchronized load cell probing and internal MCU temperature.
 CONFIG_WANT_ADC=y
 CONFIG_WANT_HX71X=y
-CONFIG_WANT_STEPPER=n
+# Kalico TRSYNC looks up stepper_stop_on_trigger even on a sensor-only MCU.
+CONFIG_WANT_STEPPER=y
 CONFIG_WANT_ENDSTOP=n
 CONFIG_WANT_BUTTONS=n
 CONFIG_WANT_TMCUART=n

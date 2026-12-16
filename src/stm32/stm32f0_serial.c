@@ -18,6 +18,7 @@
   #define GPIO_Tx GPIO('A', 9)
   #define USARTx_FUNCTION GPIO_FUNCTION(1)
   #define USARTx ((USART_TypeDef *)USART0)
+  #define USARTx_RESET RCU_USART0RST
   #define USARTx_IRQn USART0_IRQn
   #define USARTx_IRQHandler USART0_IRQHandler
 #elif CONFIG_MACH_GD32E23X && CONFIG_STM32_SERIAL_USART2
@@ -26,6 +27,7 @@
   #define GPIO_Tx GPIO('A', 2)
   #define USARTx_FUNCTION GPIO_FUNCTION(1)
   #define USARTx ((USART_TypeDef *)USART1)
+  #define USARTx_RESET RCU_USART1RST
   #define USARTx_IRQn USART1_IRQn
   #define USARTx_IRQHandler USART1_IRQHandler
 #elif CONFIG_STM32_SERIAL_USART1
@@ -177,6 +179,13 @@ void
 serial_init(void)
 {
     enable_pclock((uint32_t)USARTx);
+
+#if CONFIG_MACH_GD32E23X
+    // The bootloader may leave USART enabled. Reset it before writing
+    // BAUD, which requires UEN=0 on GD32E23x.
+    RCU_REG_VAL(USARTx_RESET) |= BIT(RCU_BIT_POS(USARTx_RESET));
+    RCU_REG_VAL(USARTx_RESET) &= ~BIT(RCU_BIT_POS(USARTx_RESET));
+#endif
 
     uint32_t pclk = get_pclock_frequency((uint32_t)USARTx);
     uint32_t div = DIV_ROUND_CLOSEST(pclk, CONFIG_SERIAL_BAUD);

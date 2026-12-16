@@ -5,6 +5,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from __future__ import annotations
 
+import contextlib
 import collections
 import logging
 from dataclasses import dataclass
@@ -63,7 +64,8 @@ class SampleStructure(Enum):
 
 # Helper for event driven webhooks and subscription based API clients
 class ApiClientHelper(object):
-    def __init__(self, printer):
+    def __init__(self, printer, start_cb=None):
+        self.start_cb = start_cb
         self.printer = printer
         self.client_cbs = []
         self.webhooks_start_resp = {}
@@ -75,9 +77,13 @@ class ApiClientHelper(object):
             if not res:
                 # This client no longer needs updates - unregister it
                 self.client_cbs.remove(client_cb)
+        return bool(self.client_cbs)
 
     # Add a client that gets data callbacks
     def add_client(self, client_cb):
+        # Webhook subscriptions and internal collectors share one stream.
+        if not self.client_cbs and self.start_cb is not None:
+            self.start_cb()
         self.client_cbs.append(client_cb)
 
     # Add Webhooks client and send header
@@ -207,8 +213,10 @@ class LoadCellCommandHelper:
         collector = self.load_cell.get_collector()
         reactor = self.printer.get_reactor()
         collector.start_collecting()
-        reactor.pause(reactor.monotonic() + 10.0)
-        samples, errors = collector.stop_collecting()
+        try:
+            reactor.pause(reactor.monotonic() + 10.0)
+        finally:
+            samples, errors = collector.stop_collecting()
         if errors:
             gcmd.respond_info(
                 "Sensor reported errors: %i errors,"
@@ -646,17 +654,19 @@ class LoadCell:
         )
         LoadCellCommandHelper(config, self)
         # Client support:
-        self.clients = ApiClientHelper(printer)
+        self.auto_start = config.getboolean(
+            "auto_start", self.config_name.split()[0] == "load_cell"
+        )
+        self.clients = ApiClientHelper(printer, self._start_sampling)
         header = {"header": SampleStructure.header_labels(self.channel_count)}
         self.clients.add_mux_endpoint(
             "load_cell/dump_force", "load_cell", self.name, header
         )
-        # startup, when klippy is ready, start capturing data
         printer.register_event_handler("klippy:ready", self._handle_ready)
 
     def _handle_do_ready(self, eventtime):
-        self.sensor.add_client(self._sensor_data_event)
-        self.add_client(self._track_force)
+        if self.auto_start:
+            self.add_client(self._track_force)
         # announce calibration status on ready
         if self.is_calibrated():
             self.printer.send_event("load_cell:calibrate", self)
@@ -698,8 +708,20 @@ class LoadCell:
                 sample.append(counts)
             samples.append(sample)
         msg = {"data": samples, "errors": errors, "overflows": overflows}
-        self.clients.send(msg)
-        return True
+        return self.clients.send(msg)
+
+    def _start_sampling(self):
+        self.sensor.add_client(self._sensor_data_event)
+
+    @contextlib.contextmanager
+    def keep_sampling(self):
+        # The MCU trigger needs ADC samples even between collectors.
+        active = True
+        self.add_client(lambda msg: active)
+        try:
+            yield
+        finally:
+            active = False
 
     # get internal events of force data
     def add_client(self, callback):

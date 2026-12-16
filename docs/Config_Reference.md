@@ -6076,6 +6076,10 @@ Load Cell. Uses an ADC sensor attached to a load cell to create a digital
 scale.
 ```
 [load_cell]
+#auto_start: True
+#   Monitor force continuously for status reporting.
+#   When False, measurements run only while in use by commands,
+#   probing or a force stream subscriber.
 sensor_type:
 #   This must be one of the supported sensor types, see below.
 #counts_per_gram:
@@ -6282,6 +6286,10 @@ See also [simple_tap_classifier] for tap validation configuration.
 
 ```
 [load_cell_probe]
+#auto_start: False
+#   Keep sampling even when the probe is idle.
+#   When False, measurements run only while in use by commands,
+#   probing or a force stream subscriber.
 sensor_type:
 #   This must be one of the supported bulk ADC sensor types and support
 #   load cell endstops on the mcu.

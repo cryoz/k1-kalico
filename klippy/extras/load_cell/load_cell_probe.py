@@ -710,6 +710,9 @@ class LoadCellPrimitives:
         collector.start_collecting(min_time=print_time)
         return collector
 
+    def keep_sampling(self):
+        return self._load_cell.keep_sampling()
+
     def build_tare_params(self, gcmd: GCodeCommand) -> LoadCellTareParams:
         return LoadCellTareParams(
             tare_samples=self._config_helper.get_tare_samples(gcmd),
@@ -776,26 +779,28 @@ class LoadCellPrimitives:
         self, mcu_probe, pos, speed, gcmd
     ) -> tuple[list[float], LoadCellSampleCollector]:
         # tare the sensor just before probing
-        self.tare_with_gcmd(gcmd)
-        # start collector after tare samples are consumed
-        collector = self._start_collector()
+        with self.keep_sampling():
+            self.tare_with_gcmd(gcmd)
+            # start collector after tare samples are consumed
+            collector = self._start_collector()
         # do homing move
         printer_homing: PrinterHoming = self._printer.lookup_object("homing")
         try:
             return printer_homing.probing_move(
                 mcu_probe, pos, speed, gcmd
             ), collector
-        except self._printer.command_error:
+        except Exception:
             collector.stop_collecting()
             raise
 
     # Wait for the MCU to trigger with no movement
     def probing_test(self, gcmd, timeout):
-        self.tare_with_gcmd(gcmd)
-        toolhead = self._printer.lookup_object("toolhead")
-        print_time = toolhead.get_last_move_time()
-        self.home_start(print_time)
-        return self.home_wait(print_time + timeout)
+        with self.keep_sampling():
+            self.tare_with_gcmd(gcmd)
+            toolhead = self._printer.lookup_object("toolhead")
+            print_time = toolhead.get_last_move_time()
+            self.home_start(print_time)
+            return self.home_wait(print_time + timeout)
 
     def validate_samples(self, samples, errors):
         self._load_cell.validate_samples(samples, errors)
@@ -826,7 +831,13 @@ class HomingMove:
         self.get_mcu = load_cell_primitives.get_mcu
         self.add_stepper = load_cell_primitives.add_stepper
         self.get_steppers = load_cell_primitives.get_steppers
-        self.home_wait = load_cell_primitives.home_wait
+        self._sampling = contextlib.ExitStack()
+
+    def home_wait(self, home_end_time):
+        try:
+            return self._load_cell_primitives.home_wait(home_end_time)
+        finally:
+            self._sampling.close()
 
     @contextlib.contextmanager
     def with_tare_params(self, params: LoadCellTareParams):
@@ -853,11 +864,17 @@ class HomingMove:
             raise self.printer.command_error(
                 "Load cell endstop has not been prepared"
             )
-        self._load_cell_primitives.tare(params)
-        toolhead = self.printer.lookup_object("toolhead")
-        # taring requires time, so print_time must be updated
-        print_time = toolhead.get_last_move_time()
-        return self._load_cell_primitives.home_start(print_time)
+        # Homing has no tap collector to keep the ADC running.
+        self._sampling.enter_context(self._load_cell_primitives.keep_sampling())
+        try:
+            self._load_cell_primitives.tare(params)
+            toolhead = self.printer.lookup_object("toolhead")
+            # taring requires time, so print_time must be updated
+            print_time = toolhead.get_last_move_time()
+            return self._load_cell_primitives.home_start(print_time)
+        except Exception:
+            self._sampling.close()
+            raise
 
     def query_endstop(self, print_time):
         return False
@@ -911,15 +928,18 @@ class TappingMove:
         epos, collector = self._load_cell_primitives.probing_move(
             self, pos, speed, gcmd
         )
-        # when pullback is disabled, skip the pullback move and tap analysis
-        if self._config_helper.is_pullback_move_disabled(gcmd):
-            collector.stop_collecting()
-            self._is_last_result_valid = True
-            return epos, self._is_last_result_valid
-        # do the pullback move
-        pullback_end_time = self.pullback_move(gcmd)
-        # collect samples from the tap
-        samples, errors = collector.collect_until(pullback_end_time)
+        try:
+            # when pullback is disabled, skip the pullback move and tap analysis
+            if self._config_helper.is_pullback_move_disabled(gcmd):
+                self._is_last_result_valid = True
+                return epos, self._is_last_result_valid
+            # do the pullback move
+            pullback_end_time = self.pullback_move(gcmd)
+            # collect samples from the tap
+            samples, errors = collector.collect_until(pullback_end_time)
+        finally:
+            if collector.is_started:
+                collector.stop_collecting()
         self._load_cell_primitives.validate_samples(samples, errors)
         # calculate how long we waited to get the data
         t_end = self._printer.get_reactor().monotonic()
@@ -1197,11 +1217,12 @@ class DriftFilterCalibration:
             toolhead.manual_move(point, max_z_velocity)
             toolhead.wait_moves()
             # Tare the sensor (probing_move behavior)
-            self._tare_callback(gcmd)
-            # Start collecting samples
-            collector: LoadCellSampleCollector = self._load_cell.get_collector()
-            print_time = toolhead.get_last_move_time()
-            collector.start_collecting(min_time=print_time)
+            with self._load_cell.keep_sampling():
+                self._tare_callback(gcmd)
+                # Start collecting samples
+                collector = self._load_cell.get_collector()
+                print_time = toolhead.get_last_move_time()
+                collector.start_collecting(min_time=print_time)
             try:
                 # Start the downward move
                 point[2] = self._horizontal_move_z
